@@ -410,17 +410,16 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             results);
 
         auto fetch = [&](size_t begin, size_t count) {
-            if (std::any_of(
-                    valid_indices.begin() + begin,
-                    valid_indices.begin() + begin + count,
-                    [&](size_t index) { return requests[index].scatter; })) {
-                std::vector<KvcsIoRequest> batch;
-                batch.reserve(count);
-                for (size_t i = 0; i < count; ++i)
-                    batch.push_back(requests[valid_indices[begin + i]]);
-                auto completed = ReadScatter(batch, deadline, limited);
+            const std::span<const size_t> sub_indices(
+                valid_indices.data() + begin, count);
+            if (std::any_of(sub_indices.begin(), sub_indices.end(),
+                            [&](size_t index) {
+                                return requests[index].scatter != nullptr;
+                            })) {
+                auto completed =
+                    ReadScatter(requests, sub_indices, deadline, limited);
                 for (size_t i = 0; i < count; ++i) {
-                    const size_t index = valid_indices[begin + i];
+                    const size_t index = sub_indices[i];
                     results[index] = std::move(completed[i]);
                     if (results[index] && requests[index].on_ready)
                         requests[index].on_ready();
@@ -566,8 +565,20 @@ class KvcsLowLevelDriver final : public KvcsDriver {
         size_t index;
         KvcsScatterCopy& copy;
         ~CopyLease() {
-            std::lock_guard lock(owner.copies_mutex_);
-            owner.copies_[index].busy = false;
+            // Reclaim failed slots that have safely drained so transient CUDA
+            // errors do not grow copies_ without bound; undrained slots remain
+            // isolated until driver teardown.
+            std::unique_ptr<KvcsScatterCopy> retired;
+            const bool reclaimable = copy.failed_ && copy.Drain();
+            {
+                std::lock_guard lock(owner.copies_mutex_);
+                if (reclaimable) {
+                    retired = std::move(owner.copies_[index].copy);
+                    owner.copies_[index].copy =
+                        std::make_unique<KvcsScatterCopy>();
+                }
+                owner.copies_[index].busy = false;
+            }
         }
     };
 
@@ -582,27 +593,22 @@ class KvcsLowLevelDriver final : public KvcsDriver {
         return {*this, i, *copies_[i].copy};
     }
 
-    KvcsIoResults ReadScatter(std::vector<KvcsIoRequest>& requests,
+    KvcsIoResults ReadScatter(std::span<const KvcsIoRequest> requests,
+                              std::span<const size_t> indices,
                               int64_t deadline, bool limited) {
-        std::vector<kvcs_ll_get_item_t> items(requests.size());
+        const size_t batch_size = indices.size();
+        std::vector<kvcs_ll_get_item_t> items(batch_size);
         bool gpu = false;
-        for (size_t i = 0; i < requests.size(); ++i) {
-            auto& request = requests[i];
+        for (size_t i = 0; i < batch_size; ++i) {
+            const auto& request = requests[indices[i]];
             PinGetRegions(request);
             gpu |= request.host_registration != nullptr;
-            // A caller may mix the legacy contiguous CPU API with scatter.
-            if (!request.scatter)
-                request.scatter = [](KvcsScatterCopy&, const KvcsIoRequest& r,
-                                     const void* data) {
-                    std::memcpy(r.slices.front().ptr, data, r.size);
-                    return true;
-                };
             items[i] = {.key = request.logical_key.c_str()};
         }
         auto lease = BorrowCopy();
         KvcsScatterBatch batch(
             requests, gpu ? registration_.Regions() : std::span<const Slice>{},
-            &lease.copy);
+            &lease.copy, indices, /*allow_contiguous_fallback=*/true);
         auto read_error = [&](ErrorCode error) {
             return error == ErrorCode::RPC_TIMEOUT
                        ? KvcsReadTimeout(limited, deadline - SteadyClockNs())
@@ -612,11 +618,11 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             client_, items.data(), static_cast<int>(items.size()),
             KvcsScatterBatch::Receive, &batch, deadline, &options_);
         if (call < 0)
-            return Errors<KvcsIoResults>(requests.size(),
+            return Errors<KvcsIoResults>(batch_size,
                                          read_error(CallError(call)));
-        KvcsIoResults results(requests.size());
+        KvcsIoResults results(batch_size);
         std::vector<size_t> pending;
-        for (size_t i = 0; i < requests.size(); ++i) {
+        for (size_t i = 0; i < batch_size; ++i) {
             switch (batch[i]) {
                 case KvcsReadState::Copied:
                     break;
@@ -641,9 +647,10 @@ class KvcsLowLevelDriver final : public KvcsDriver {
                 break;
             }
             size_t end = begin, bytes = 0;
-            while (end < pending.size() && requests[pending[end]].size <=
-                                               config_.max_value_size - bytes)
-                bytes += requests[pending[end++]].size;
+            while (end < pending.size() &&
+                   requests[indices[pending[end]]].size <=
+                       config_.max_value_size - bytes)
+                bytes += requests[indices[pending[end++]]].size;
             const size_t count = end - begin;
             auto storage = std::make_unique_for_overwrite<char[]>(bytes);
             std::vector<kvcs_ll_get_item_t> fallback_items(count);
@@ -653,9 +660,10 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             size_t offset = 0;
             for (size_t j = 0; j < count; ++j) {
                 const size_t i = pending[begin + j];
+                const auto& request = requests[indices[i]];
                 fallback_items[j] = items[i];
                 buffers[j] = storage.get() + offset;
-                capacities[j] = requests[i].size;
+                capacities[j] = request.size;
                 offset += capacities[j];
             }
             const int rc = SteadyClockNs() >= deadline
@@ -667,18 +675,22 @@ class KvcsLowLevelDriver final : public KvcsDriver {
                                      lengths.data(), deadline, &options_);
             for (size_t j = 0; j < count; ++j) {
                 const size_t i = pending[begin + j];
+                const auto& request = requests[indices[i]];
                 if (rc < 0)
                     results[i] = tl::unexpected(read_error(CallError(rc)));
                 else if (statuses[j] <= 0)
                     results[i] = tl::unexpected(
                         statuses[j] == 0 ? ErrorCode::OBJECT_NOT_FOUND
                                          : read_error(ItemError(statuses[j])));
-                else if (lengths[j] != requests[i].size)
+                else if (lengths[j] != request.size)
                     results[i] = tl::unexpected(ErrorCode::FILE_READ_FAIL);
-                else {
+                else if (!request.scatter) {
+                    std::memcpy(request.slices.front().ptr, buffers[j],
+                                request.size);
+                } else {
                     lease.copy.pinned_source_ = false;
                     const bool submitted =
-                        lease.copy.Copy(requests[i], buffers[j]);
+                        lease.copy.Copy(request, buffers[j]);
                     const bool finished = lease.copy.Finish();
                     if (!submitted || !finished)
                         results[i] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
@@ -686,8 +698,9 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             }
             begin = end;
         }
-        VLOG(1) << "KVCS IOV batch keys=" << requests.size()
-                << " registered_source_hits=" << batch.PinnedCopies();
+        VLOG(1) << "KVCS IOV batch keys=" << batch_size
+                << " registered_source_hits=" << batch.PinnedCopies()
+                << " pending_fallback=" << pending.size();
         return results;
     }
 
@@ -732,7 +745,18 @@ tl::expected<std::unique_ptr<KvcsDriver>, ErrorCode> CreateKvcsLowLevelDriver(
 #ifdef MOONCAKE_HAVE_KVCS_SDK
     auto config = ReadConfig();
     if (!config) return tl::make_unexpected(config.error());
-    if (probe) config->probe_deadline_ns = DeadlineNs(1000);
+    if (probe) {
+        // Probe only reads/writes an 8-byte sentinel key under a 1s deadline;
+        // avoid allocating full-sized GET/SET SHM IOV worker pools.
+        config->max_value_size = 4096;
+        config->max_keys_per_batch = 1;
+        config->read_window = 1;
+        config->write_window = 1;
+        config->get_workers = 1;
+        config->set_workers = 1;
+        config->simple_workers = 1;
+        config->probe_deadline_ns = DeadlineNs(1000);
+    }
     return std::unique_ptr<KvcsDriver>(
         std::make_unique<KvcsLowLevelDriver>(*config, mountpoint_index));
 #else

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstring>
 #include <span>
 #include <vector>
 
@@ -111,31 +112,46 @@ class KvcsScatterBatch {
    public:
     explicit KvcsScatterBatch(std::span<const KvcsIoRequest> requests,
                               std::span<const Slice> pinned = {},
-                              KvcsScatterCopy* copy = nullptr)
+                              KvcsScatterCopy* copy = nullptr,
+                              std::span<const size_t> indices = {},
+                              bool allow_contiguous_fallback = false)
         : requests_(requests),
+          indices_(indices),
           pinned_(pinned),
-          states_(requests.size(), KvcsReadState::Pending),
-          copy_(copy ? *copy : owned_copy_) {}
+          states_(indices.empty() ? requests.size() : indices.size(),
+                  KvcsReadState::Pending),
+          copy_(copy ? *copy : owned_copy_),
+          allow_contiguous_fallback_(allow_contiguous_fallback) {}
 
     static void Receive(int count, const void* const* data, const size_t* sizes,
                         const int* statuses, void* ctx) noexcept {
         auto& batch = *static_cast<KvcsScatterBatch*>(ctx);
-        if (count < 0 || static_cast<size_t>(count) != batch.requests_.size() ||
+        if (count < 0 || static_cast<size_t>(count) != batch.states_.size() ||
             !data || !sizes || !statuses) {
             for (auto& state : batch.states_)
                 if (state == KvcsReadState::Pending)
                     state = KvcsReadState::CopyFailed;
             return;
         }
-        for (size_t i = 0; i < batch.requests_.size(); ++i) {
+        for (size_t i = 0; i < batch.states_.size(); ++i) {
             auto& state = batch.states_[i];
             if (statuses[i] <= 0 || state != KvcsReadState::Pending) continue;
-            const auto& request = batch.requests_[i];
+            const auto& request = batch.RequestAt(i);
             if (!data[i] || sizes[i] != request.size) {
                 state = KvcsReadState::InvalidLength;
                 continue;
             }
             try {
+                if (!request.scatter && batch.allow_contiguous_fallback_) {
+                    if (batch.copy_.failed_ || request.slices.empty()) {
+                        state = KvcsReadState::CopyFailed;
+                    } else {
+                        std::memcpy(request.slices.front().ptr, data[i],
+                                    request.size);
+                        state = KvcsReadState::Submitted;
+                    }
+                    continue;
+                }
                 batch.copy_.pinned_source_ = batch.IsPinned(data[i], sizes[i]);
                 state = batch.copy_.Copy(request, data[i])
                             ? KvcsReadState::Submitted
@@ -160,6 +176,9 @@ class KvcsScatterBatch {
     size_t PinnedCopies() const { return pinned_copies_; }
 
    private:
+    const KvcsIoRequest& RequestAt(size_t i) const noexcept {
+        return indices_.empty() ? requests_[i] : requests_[indices_[i]];
+    }
     bool IsPinned(const void* data, size_t size) const noexcept {
         const auto address = reinterpret_cast<uintptr_t>(data);
         for (const auto& region : pinned_) {
@@ -171,11 +190,13 @@ class KvcsScatterBatch {
         return false;
     }
     std::span<const KvcsIoRequest> requests_;
+    std::span<const size_t> indices_;
     std::span<const Slice> pinned_;
     std::vector<KvcsReadState> states_;
     KvcsScatterCopy owned_copy_;
     KvcsScatterCopy& copy_;
     size_t pinned_copies_ = 0;
+    bool allow_contiguous_fallback_ = false;
 };
 
 }  // namespace mooncake

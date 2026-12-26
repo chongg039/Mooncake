@@ -8581,6 +8581,7 @@ RealClient::batch_get_into_multi_buffers_internal(
     std::unordered_map<std::string, DiskKeyInfo> valid_local_disk_ops;
     std::vector<DuplicateDiskOp> duplicate_disk_ops;
     bool has_memory = false;
+    const bool kvcs_scatter_read = client_->SupportsKvcsScatterRead();
     valid_operations.reserve(num_keys);
     auto local_endpoints = client_->GetLocalEndpoints();
     KickPrefetchForDiskHeadedKeys(keys, query_results, local_endpoints);
@@ -8632,7 +8633,7 @@ RealClient::batch_get_into_multi_buffers_internal(
         std::vector<Slice> key_slices;
         key_slices.reserve(buffers.size());
         if (replica.is_memory_replica() || replica.is_nof_replica() ||
-            (replica.is_dfs_replica() && client_->SupportsKvcsScatterRead())) {
+            (replica.is_dfs_replica() && kvcs_scatter_read)) {
             // KVCS can consume the same GPU scatter destinations in its
             // callback.
             has_memory |= replica.is_memory_replica();

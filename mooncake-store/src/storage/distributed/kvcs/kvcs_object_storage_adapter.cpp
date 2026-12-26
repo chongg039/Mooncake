@@ -3,6 +3,7 @@
 #include <array>
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <unordered_set>
 #include <utility>
 
@@ -42,7 +43,9 @@ class CudaContextGuard {
             }
             saved_ = true;
         }
+        if (current_device_ == device) return cudaSuccess;
         const auto rc = cudaSetDevice(device);
+        if (rc == cudaSuccess) current_device_ = device;
         LOG_IF(ERROR, rc != cudaSuccess)
             << "KVCS could not select CUDA device=" << device << ": "
             << cudaGetErrorString(rc);
@@ -52,6 +55,7 @@ class CudaContextGuard {
     bool Restore() {
         if (!saved_) return true;
         saved_ = false;
+        current_device_ = -1;
         const auto rc = cuCtxSetCurrent(original_);
         LOG_IF(ERROR, rc != CUDA_SUCCESS)
             << "KVCS could not restore CUDA context, rc=" << rc;
@@ -60,6 +64,7 @@ class CudaContextGuard {
 
    private:
     CUcontext original_ = nullptr;
+    int current_device_ = -1;
     bool saved_ = false;
 };
 
@@ -131,17 +136,20 @@ bool ScatterFromHost(KvcsScatterCopy& copy, const KvcsIoRequest& request,
     copy.finish_ = FinishCuda;
     copy.destroy_ = DestroyCuda;
     CudaContextGuard context;
-    for (size_t i = 0; i < request.slices.size(); ++i) {
-        const auto& slice = request.slices[i];
-        const int device = request.device_ids[i];
-        if (device < 0) {
-            std::memcpy(slice.ptr, src, slice.size);
-        } else {
-            if (context.Select(device) != cudaSuccess) return false;
-            auto it = std::find_if(
-                copy.streams_.begin(), copy.streams_.end(),
-                [device](const auto& s) { return s.device == device; });
-            if (it == copy.streams_.end()) {
+    int last_device = -1;
+    size_t last_stream_idx = std::numeric_limits<size_t>::max();
+    auto ensure_stream = [&](int device) -> KvcsScatterCopy::Stream* {
+        if (context.Select(device) != cudaSuccess) return nullptr;
+        size_t stream_idx = last_stream_idx;
+        if (device != last_device || stream_idx >= copy.streams_.size()) {
+            stream_idx = copy.streams_.size();
+            for (size_t j = 0; j < copy.streams_.size(); ++j) {
+                if (copy.streams_[j].device == device) {
+                    stream_idx = j;
+                    break;
+                }
+            }
+            if (stream_idx == copy.streams_.size()) {
                 // Allocate the vector slot before creating the CUDA resource.
                 copy.streams_.push_back({device, nullptr});
                 cudaStream_t stream = nullptr;
@@ -151,24 +159,140 @@ bool ScatterFromHost(KvcsScatterCopy& copy, const KvcsIoRequest& request,
                     copy.streams_.pop_back();
                     LOG(ERROR) << "KVCS stream create failed: "
                                << cudaGetErrorString(rc);
-                    return false;
+                    return nullptr;
                 }
-                it = std::prev(copy.streams_.end());
-                it->handle = stream;
+                copy.streams_.back().handle = stream;
             }
-            it->pending = true;
-            const auto rc = cudaMemcpyAsync(
-                slice.ptr, src, slice.size, cudaMemcpyHostToDevice,
-                static_cast<cudaStream_t>(it->handle));
-            if (rc != cudaSuccess) {
-                LOG(ERROR) << "KVCS H2D submit failed, device=" << device
-                           << ", bytes=" << slice.size << ": "
-                           << cudaGetErrorString(rc);
-                return false;
+            last_device = device;
+            last_stream_idx = stream_idx;
+        }
+        return &copy.streams_[stream_idx];
+    };
+    auto submit_one = [&](int device, void* dst_ptr, const char* src_ptr,
+                          size_t bytes) -> bool {
+        auto* slot = ensure_stream(device);
+        if (!slot) return false;
+        const auto rc =
+            cudaMemcpyAsync(dst_ptr, src_ptr, bytes, cudaMemcpyHostToDevice,
+                            static_cast<cudaStream_t>(slot->handle));
+        if (rc != cudaSuccess) {
+            LOG(ERROR) << "KVCS H2D submit failed, device=" << device
+                       << ", bytes=" << bytes << ": "
+                       << cudaGetErrorString(rc);
+            return false;
+        }
+        slot->pending = true;
+        return true;
+    };
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    constexpr size_t kBatchAsyncMinSlices = 16;
+    const bool use_batch_async = request.slices.size() >= kBatchAsyncMinSlices;
+    std::vector<void*> batch_dsts;
+    std::vector<void*> batch_srcs;
+    std::vector<size_t> batch_sizes;
+    int batch_device = -1;
+    auto flush_batch = [&]() -> bool {
+        if (batch_dsts.empty()) return true;
+        if (batch_dsts.size() < kBatchAsyncMinSlices) {
+            bool ok = true;
+            for (size_t k = 0; k < batch_dsts.size(); ++k) {
+                if (!submit_one(batch_device, batch_dsts[k],
+                                static_cast<const char*>(batch_srcs[k]),
+                                batch_sizes[k])) {
+                    ok = false;
+                    break;
+                }
+            }
+            batch_dsts.clear();
+            batch_srcs.clear();
+            batch_sizes.clear();
+            return ok;
+        }
+        auto* slot = ensure_stream(batch_device);
+        if (!slot) return false;
+        cudaMemcpyAttributes attr{};
+        attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+        attr.srcLocHint.type = cudaMemLocationTypeHost;
+        attr.srcLocHint.id = 0;
+        attr.dstLocHint.type = cudaMemLocationTypeDevice;
+        attr.dstLocHint.id = batch_device;
+        size_t attr_idx = 0;
+        auto rc = cudaMemcpyBatchAsync(batch_dsts.data(), batch_srcs.data(),
+                                       batch_sizes.data(), batch_dsts.size(),
+                                       &attr, &attr_idx, 1,
+                                       static_cast<cudaStream_t>(slot->handle));
+        if (rc == cudaErrorNotSupported) {
+            cudaGetLastError();
+            rc = cudaSuccess;
+            for (size_t k = 0; k < batch_dsts.size(); ++k) {
+                rc = cudaMemcpyAsync(batch_dsts[k], batch_srcs[k],
+                                     batch_sizes[k], cudaMemcpyHostToDevice,
+                                     static_cast<cudaStream_t>(slot->handle));
+                if (rc != cudaSuccess) break;
+                slot->pending = true;
             }
         }
-        src += slice.size;
+        if (rc != cudaSuccess) {
+            LOG(ERROR) << "KVCS H2D submit failed, device=" << batch_device
+                       << ", count=" << batch_dsts.size() << ": "
+                       << cudaGetErrorString(rc);
+            batch_dsts.clear();
+            batch_srcs.clear();
+            batch_sizes.clear();
+            return false;
+        }
+        slot->pending = true;
+        batch_dsts.clear();
+        batch_srcs.clear();
+        batch_sizes.clear();
+        return true;
+    };
+    if (use_batch_async) {
+        batch_dsts.reserve(request.slices.size());
+        batch_srcs.reserve(request.slices.size());
+        batch_sizes.reserve(request.slices.size());
     }
+#endif
+    for (size_t i = 0; i < request.slices.size(); ++i) {
+        const auto& slice = request.slices[i];
+        const int device = request.device_ids[i];
+        if (device < 0) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+            if (use_batch_async && !flush_batch()) return false;
+#endif
+            std::memcpy(slice.ptr, src, slice.size);
+            src += slice.size;
+            continue;
+        }
+        // Coalesce contiguous slices targeting the same GPU into one H2D DMA.
+        void* dst_ptr = slice.ptr;
+        size_t total_bytes = slice.size;
+        while (i + 1 < request.slices.size() &&
+               request.device_ids[i + 1] == device &&
+               reinterpret_cast<uintptr_t>(dst_ptr) + total_bytes ==
+                   reinterpret_cast<uintptr_t>(request.slices[i + 1].ptr)) {
+            total_bytes += request.slices[++i].size;
+        }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+        if (use_batch_async) {
+            if (!batch_dsts.empty() && device != batch_device) {
+                if (!flush_batch()) return false;
+            }
+            batch_device = device;
+            batch_dsts.push_back(dst_ptr);
+            batch_srcs.push_back(const_cast<char*>(src));
+            batch_sizes.push_back(total_bytes);
+        } else if (!submit_one(device, dst_ptr, src, total_bytes)) {
+            return false;
+        }
+#else
+        if (!submit_one(device, dst_ptr, src, total_bytes)) return false;
+#endif
+        src += total_bytes;
+    }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    if (use_batch_async && !flush_batch()) return false;
+#endif
     return context.Restore();
 #else
     (void)copy;

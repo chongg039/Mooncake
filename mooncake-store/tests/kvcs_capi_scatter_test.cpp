@@ -192,6 +192,19 @@ cudaError_t cudaStreamDestroy(cudaStream_t stream) {
     cuda_state.destroyed.push_back(CurrentDevice());
     return cudaSuccess;
 }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+cudaError_t cudaMemcpyBatchAsync(void* const* dsts, const void* const* srcs,
+                                 const size_t* sizes, size_t count,
+                                 cudaMemcpyAttributes*, size_t*, size_t,
+                                 cudaStream_t stream) {
+    for (size_t i = 0; i < count; ++i) {
+        const auto rc = cudaMemcpyAsync(dsts[i], srcs[i], sizes[i],
+                                        cudaMemcpyHostToDevice, stream);
+        if (rc != cudaSuccess) return rc;
+    }
+    return cudaSuccess;
+}
+#endif
 cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t size,
                             cudaMemcpyKind kind, cudaStream_t stream) {
     EXPECT_EQ(reinterpret_cast<CUcontext>(stream), current);
@@ -431,6 +444,20 @@ TEST_F(KvcsCapiScatterTest, RegistersOnceAndDestroysStreamsBeforeSdkMappings) {
     EXPECT_EQ(sdk.events, (std::vector<std::string>{"streams", "destroy"}));
 #endif
     EXPECT_EQ(sdk.destroyed, 1);
+}
+
+
+TEST_F(KvcsCapiScatterTest, ProbeDriverUsesLightweightConfig) {
+    setenv("MOONCAKE_KVCS_MAX_VALUE_SIZE", "33554432", 1);
+    setenv("MOONCAKE_KVCS_GET_WORKERS", "8", 1);
+    setenv("MOONCAKE_KVCS_SET_WORKERS", "8", 1);
+    auto driver = CreateKvcsLowLevelDriver(0, /*probe=*/true);
+    unsetenv("MOONCAKE_KVCS_MAX_VALUE_SIZE");
+    unsetenv("MOONCAKE_KVCS_GET_WORKERS");
+    unsetenv("MOONCAKE_KVCS_SET_WORKERS");
+    ASSERT_TRUE(driver);
+    EXPECT_EQ((*driver)->MaxValueSize(), 4096U);
+    ASSERT_TRUE((*driver)->Init());
 }
 
 TEST_F(KvcsCapiScatterTest, CopyFailureIsNotRetriedOrReportedAsMiss) {
@@ -695,3 +722,19 @@ TEST_F(KvcsCapiScatterTest, PinFailureFallsBackAndUnpinFailureRetainsClient) {
 }
 #endif
 }  // namespace
+#ifdef USE_CUDA
+
+TEST_F(KvcsCapiScatterTest, CoalescesContiguousSameDeviceSlices) {
+    auto adapter = std::make_unique<KvcsObjectStorageAdapter>();
+    ASSERT_TRUE(adapter->Init());
+    char output[4]{};
+    for (int i = 0; i < 4; ++i) cuda_state.devices[output + i] = 1;
+    const std::array<Slice, 4> slices{
+        {{output, 1}, {output + 1, 1}, {output + 2, 1}, {output + 3, 1}}};
+    const auto results = adapter->GetBatch({{"hit", nullptr, 4, {}, slices}});
+    ASSERT_EQ(results.size(), 1);
+    ASSERT_TRUE(results[0]);
+    EXPECT_EQ(std::string(output, 4), "data");
+}
+
+#endif

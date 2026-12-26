@@ -788,6 +788,7 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
         std::vector<std::vector<char>> staging_buffers;
         std::vector<size_t> staging_request_positions;
         std::vector<size_t> request_indices;
+        const bool kvcs_scatter_read = SupportsKvcsScatterRead();
         object_requests.reserve(requests.size());
         staging_buffers.reserve(requests.size());
         staging_request_positions.reserve(requests.size());
@@ -804,8 +805,7 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
             }
             void* buffer = request.slices.front().ptr;
             size_t staging_position = std::numeric_limits<size_t>::max();
-            const bool scatter =
-                !request.range_read && SupportsKvcsScatterRead();
+            const bool scatter = !request.range_read && kvcs_scatter_read;
             if (!scatter && request.slices.size() > 1) {
                 staging_position = staging_buffers.size();
                 staging_buffers.emplace_back(

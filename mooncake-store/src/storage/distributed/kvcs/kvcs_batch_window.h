@@ -91,8 +91,10 @@ class KvcsBatchWindow {
    private:
     static bool Overlap(std::span<const KvcsIoRequest> destinations,
                         std::span<const size_t> indices) {
+        size_t total_slices = 0;
+        for (auto i : indices) total_slices += destinations[i].slices.size();
         std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
-        ranges.reserve(indices.size());
+        ranges.reserve(total_slices);
         for (auto i : indices) {
             for (const auto& slice : destinations[i].slices) {
                 const auto begin = reinterpret_cast<uintptr_t>(slice.ptr);
