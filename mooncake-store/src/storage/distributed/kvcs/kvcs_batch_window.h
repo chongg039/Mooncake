@@ -67,12 +67,17 @@ class KvcsBatchWindow {
             return;
         }
         const auto slots = std::min(width_, batches);
-        std::latch done(slots);
+        if (slots <= 1) {
+            drain();
+            return;
+        }
+        const auto helpers = slots - 1;
+        std::latch done(helpers);
         size_t submitted = 0;
         try {
             std::call_once(
                 init_, [&] { pool_ = std::make_unique<ThreadPool>(width_); });
-            for (; submitted < slots; ++submitted) {
+            for (; submitted < helpers; ++submitted) {
                 pool_->enqueue([&] {
                     drain();
                     done.count_down();
@@ -81,10 +86,10 @@ class KvcsBatchWindow {
         } catch (...) {
             LOG_EVERY_N(WARNING, 100)
                 << "KVCS batch window could only start " << submitted << " of "
-                << slots << " tasks";
-            if (!submitted) drain();
-            done.count_down(slots - submitted);
+                << helpers << " tasks";
+            done.count_down(helpers - submitted);
         }
+        drain();
         done.wait();
     }
 

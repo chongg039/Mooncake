@@ -1610,6 +1610,14 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         if (enable_kvcs) {
             file_storage_config.storage_backend_type =
                 StorageBackendType::kDistributed;
+            // KVCS-only mode does not use FileStorage's 1.25 GiB local SSD
+            // staging buffer (especially with PR #12 zero-copy IOV read).
+            // Shrink default to 64 MiB unless explicitly overridden by env.
+            if (!enable_ssd_offload && !globalConfig().ascend_use_fabric_mem &&
+                std::getenv("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES") ==
+                    nullptr) {
+                file_storage_config.local_buffer_size = 64 * kMB;
+            }
         }
         if (!ssd_offload_path.empty()) {
             file_storage_config.storage_filepath = ssd_offload_path;
