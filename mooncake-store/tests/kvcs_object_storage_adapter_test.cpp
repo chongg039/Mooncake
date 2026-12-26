@@ -646,7 +646,7 @@ TEST(KvcsObjectStorageAdapterTest, OfficialMockWorkerDefaultsAndOverrides) {
         ASSERT_TRUE(result);
         EXPECT_NE(log.find(workers), std::string::npos) << log;
     };
-    check("get_workers=8 set_workers=8");
+    check("get_workers=8 set_workers=1");
     setenv("MOONCAKE_KVCS_GET_WORKERS", "3", 1);
     setenv("MOONCAKE_KVCS_SET_WORKERS", "5", 1);
     check("get_workers=3 set_workers=5");

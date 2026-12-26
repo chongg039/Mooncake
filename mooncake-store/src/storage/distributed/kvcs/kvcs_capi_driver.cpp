@@ -41,7 +41,9 @@ struct Config {
     int read_window = 8;
     int write_window = 8;
     int get_workers = 8;
-    int set_workers = 8;
+    // Write path is off the foreground GET path; defaulting to 1 SET worker
+    // avoids ~40% unused SHM/RSS per client (override via MOONCAKE_KVCS_SET_WORKERS).
+    int set_workers = 1;
     int simple_workers = 1;
     uint64_t operation_timeout_ms = 30000;
     int64_t probe_deadline_ns = 0;

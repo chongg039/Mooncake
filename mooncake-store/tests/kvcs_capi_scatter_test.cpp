@@ -192,19 +192,6 @@ cudaError_t cudaStreamDestroy(cudaStream_t stream) {
     cuda_state.destroyed.push_back(CurrentDevice());
     return cudaSuccess;
 }
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
-cudaError_t cudaMemcpyBatchAsync(void* const* dsts, const void* const* srcs,
-                                 const size_t* sizes, size_t count,
-                                 cudaMemcpyAttributes*, size_t*, size_t,
-                                 cudaStream_t stream) {
-    for (size_t i = 0; i < count; ++i) {
-        const auto rc = cudaMemcpyAsync(dsts[i], srcs[i], sizes[i],
-                                        cudaMemcpyHostToDevice, stream);
-        if (rc != cudaSuccess) return rc;
-    }
-    return cudaSuccess;
-}
-#endif
 cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t size,
                             cudaMemcpyKind kind, cudaStream_t stream) {
     EXPECT_EQ(reinterpret_cast<CUcontext>(stream), current);
